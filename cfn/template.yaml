@@ -1,0 +1,342 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  AWS Cost Advisor Agent - Strands Agents SDK + Bedrock AgentCore + AWS Chatbot (Slack)
+  ハンズオン用 CloudFormation テンプレート
+
+# ===========================================================================
+# Parameters
+# ===========================================================================
+Parameters:
+  # --- General ---
+  ProjectName:
+    Type: String
+    Default: cost-advisor-agent
+    Description: プロジェクト名 (リソース名のプレフィックスに使用)
+
+  # --- ECR ---
+  LambdaImageUri:
+    Type: String
+    Description: >
+      Lambda コンテナイメージの ECR URI
+      (例: 123456789012.dkr.ecr.us-west-2.amazonaws.com/cost-advisor-agent:latest)
+
+  # --- Bedrock ---
+  BedrockModelId:
+    Type: String
+    Default: anthropic.claude-sonnet-4-20250514-v1:0
+    Description: Bedrock で使用するモデル ID
+
+  BedrockRegion:
+    Type: String
+    Default: us-west-2
+    Description: Bedrock モデルのリージョン
+    AllowedValues:
+      - us-east-1
+      - us-west-2
+      - ap-northeast-1
+      - eu-central-1
+
+  # --- Slack ---
+  SlackWorkspaceId:
+    Type: String
+    Description: >
+      Slack ワークスペース ID。
+      Amazon Q Developer コンソールで Slack ワークスペースを認証後に取得できます。
+
+  SlackChannelId:
+    Type: String
+    Description: >
+      Slack チャンネル ID。
+      Slack でチャンネルの詳細を開き、チャンネル ID をコピーしてください。
+
+  # --- AgentCore (Optional) ---
+  DeployAgentCore:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Bedrock AgentCore Runtime もデプロイするかどうか
+
+  AgentCoreImageUri:
+    Type: String
+    Default: ""
+    Description: >
+      AgentCore 用コンテナイメージの ECR URI (DeployAgentCore=true の場合に必要)
+
+# ===========================================================================
+# Conditions
+# ===========================================================================
+Conditions:
+  ShouldDeployAgentCore: !Equals [!Ref DeployAgentCore, "true"]
+
+# ===========================================================================
+# Resources
+# ===========================================================================
+Resources:
+
+  # -------------------------------------------------------------------------
+  # ECR Repository
+  # -------------------------------------------------------------------------
+  ECRRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub "${ProjectName}"
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "Keep last 5 images",
+                "selection": {
+                  "tagStatus": "any",
+                  "countType": "imageCountMoreThan",
+                  "countNumber": 5
+                },
+                "action": {
+                  "type": "expire"
+                }
+              }
+            ]
+          }
+
+  # -------------------------------------------------------------------------
+  # IAM Role - Lambda Execution
+  # -------------------------------------------------------------------------
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-lambda-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: CostExplorerAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ce:GetCostAndUsage
+                  - ce:GetCostForecast
+                  - ce:GetDimensionValues
+                  - ce:GetTags
+                  - ce:GetCostCategories
+                Resource: "*"
+        - PolicyName: BedrockAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource: !Sub "arn:aws:bedrock:${BedrockRegion}::foundation-model/${BedrockModelId}"
+
+  # -------------------------------------------------------------------------
+  # Lambda Function - Cost Advisor Agent
+  # -------------------------------------------------------------------------
+  CostAdvisorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}"
+      PackageType: Image
+      Code:
+        ImageUri: !Ref LambdaImageUri
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 120
+      MemorySize: 512
+      Environment:
+        Variables:
+          BEDROCK_MODEL_ID: !Ref BedrockModelId
+          BEDROCK_REGION: !Ref BedrockRegion
+      Architectures:
+        - x86_64
+
+  # -------------------------------------------------------------------------
+  # SNS Topic - Chatbot 通知用
+  # -------------------------------------------------------------------------
+  ChatbotNotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${ProjectName}-notifications"
+
+  # -------------------------------------------------------------------------
+  # IAM Role - AWS Chatbot
+  # -------------------------------------------------------------------------
+  ChatbotRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-chatbot-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: chatbot.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LambdaInvokePolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource: !GetAtt CostAdvisorFunction.Arn
+        - PolicyName: CloudWatchReadOnly
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cloudwatch:DescribeAlarms
+                  - cloudwatch:GetMetricData
+                  - logs:DescribeLogGroups
+                  - logs:GetLogEvents
+                Resource: "*"
+
+  # -------------------------------------------------------------------------
+  # AWS Chatbot - Custom Action (コスト照会)
+  # -------------------------------------------------------------------------
+  CostQueryAction:
+    Type: AWS::Chatbot::CustomAction
+    Properties:
+      ActionName: !Sub "${ProjectName}-query"
+      AliasName: cost-query
+      Definition:
+        CommandText: !Sub "lambda invoke --function-name ${CostAdvisorFunction} --payload '{\"prompt\": \"今月のAWSコストをサービス別に教えてください\"}' /dev/stdout"
+
+  # -------------------------------------------------------------------------
+  # AWS Chatbot - Custom Action (コスト予測)
+  # -------------------------------------------------------------------------
+  CostForecastAction:
+    Type: AWS::Chatbot::CustomAction
+    Properties:
+      ActionName: !Sub "${ProjectName}-forecast"
+      AliasName: cost-forecast
+      Definition:
+        CommandText: !Sub "lambda invoke --function-name ${CostAdvisorFunction} --payload '{\"prompt\": \"来月のAWSコスト予測を教えてください\"}' /dev/stdout"
+
+  # -------------------------------------------------------------------------
+  # AWS Chatbot - Custom Action (トップコスト)
+  # -------------------------------------------------------------------------
+  TopCostAction:
+    Type: AWS::Chatbot::CustomAction
+    Properties:
+      ActionName: !Sub "${ProjectName}-top-costs"
+      AliasName: top-costs
+      Definition:
+        CommandText: !Sub "lambda invoke --function-name ${CostAdvisorFunction} --payload '{\"prompt\": \"コストが高い上位5つのサービスを教えてください\"}' /dev/stdout"
+
+  # -------------------------------------------------------------------------
+  # AWS Chatbot - Slack Channel Configuration
+  # -------------------------------------------------------------------------
+  SlackChannelConfig:
+    Type: AWS::Chatbot::SlackChannelConfiguration
+    Properties:
+      ConfigurationName: !Sub "${ProjectName}-slack"
+      IamRoleArn: !GetAtt ChatbotRole.Arn
+      SlackChannelId: !Ref SlackChannelId
+      SlackWorkspaceId: !Ref SlackWorkspaceId
+      SnsTopicArns:
+        - !Ref ChatbotNotificationTopic
+      CustomizationResourceArns:
+        - !GetAtt CostQueryAction.CustomActionArn
+        - !GetAtt CostForecastAction.CustomActionArn
+        - !GetAtt TopCostAction.CustomActionArn
+      LoggingLevel: INFO
+
+  # -------------------------------------------------------------------------
+  # Bedrock AgentCore Runtime (Optional)
+  # -------------------------------------------------------------------------
+  AgentCoreExecutionRole:
+    Type: AWS::IAM::Role
+    Condition: ShouldDeployAgentCore
+    Properties:
+      RoleName: !Sub "${ProjectName}-agentcore-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: agentcore.bedrock.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CostExplorerAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ce:GetCostAndUsage
+                  - ce:GetCostForecast
+                  - ce:GetDimensionValues
+                  - ce:GetTags
+                Resource: "*"
+        - PolicyName: BedrockAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource: !Sub "arn:aws:bedrock:${BedrockRegion}::foundation-model/${BedrockModelId}"
+
+  AgentCoreRuntime:
+    Type: AWS::BedrockAgentCore::Runtime
+    Condition: ShouldDeployAgentCore
+    Properties:
+      AgentRuntimeName: !Sub "${ProjectName}-runtime"
+      Description: "AWS Cost Advisor Agent - Strands Agents on AgentCore"
+      RoleArn: !GetAtt AgentCoreExecutionRole.Arn
+      AgentRuntimeArtifact:
+        ContainerConfiguration:
+          ContainerUri: !Ref AgentCoreImageUri
+      NetworkConfiguration:
+        NetworkMode: PUBLIC
+      EnvironmentVariables:
+        BEDROCK_MODEL_ID: !Ref BedrockModelId
+        BEDROCK_REGION: !Ref BedrockRegion
+
+# ===========================================================================
+# Outputs
+# ===========================================================================
+Outputs:
+  ECRRepositoryUri:
+    Description: ECR リポジトリ URI
+    Value: !GetAtt ECRRepository.RepositoryUri
+
+  LambdaFunctionArn:
+    Description: Lambda 関数 ARN
+    Value: !GetAtt CostAdvisorFunction.Arn
+
+  LambdaFunctionName:
+    Description: Lambda 関数名
+    Value: !Ref CostAdvisorFunction
+
+  ChatbotSlackConfigArn:
+    Description: AWS Chatbot Slack 設定 ARN
+    Value: !Ref SlackChannelConfig
+
+  SNSTopicArn:
+    Description: SNS トピック ARN
+    Value: !Ref ChatbotNotificationTopic
+
+  AgentCoreRuntimeArn:
+    Condition: ShouldDeployAgentCore
+    Description: Bedrock AgentCore Runtime ARN
+    Value: !GetAtt AgentCoreRuntime.AgentRuntimeArn
+
+  AgentCoreRuntimeId:
+    Condition: ShouldDeployAgentCore
+    Description: Bedrock AgentCore Runtime ID
+    Value: !GetAtt AgentCoreRuntime.AgentRuntimeId
